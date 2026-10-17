@@ -274,7 +274,7 @@
 <li><strong>封面图</strong>：点击上传，会显示在首页卡片和文章头图（封面与正文首图重复时会自动去重，不会一图两现）</li>
 <li><strong>标签</strong>：输入后回车，最多 8 个，支持历史标签补全</li>
 <li><strong>分类</strong>：下拉选择（一篇文章只归一个分类），分类本身在后台「文章 → 分类标签」页签维护</li>
-<li><strong>Slug</strong>：留空自动生成——英文标题转短横线格式（<code>my-first-post</code>），中文标题用「发布日期 + 4 位随机位」（如 <code>20261007-k3fx</code>，按北京时间）；重名自动加序号不会发布失败。想自定义就填字母 / 数字 / 中文 / 短横线</li>
+<li><strong>Slug</strong>：留空自动生成——英文标题转短横线格式（<code>my-first-post</code>），中文标题用「发布日期 + 4 位随机位」（如 <code>20261007-k3fx</code>，按北京时间）；重名自动加序号不会发布失败。想自定义就填字母 / 数字 / 中文 / 短横线；改过 slug 的文章，<strong>旧地址自动永久 301 到新地址</strong>（搜索引擎与老访客不断链，历史 slug 最多记 20 个）</li>
 <li><strong>置顶</strong>：打开后文章在首页列表置顶</li>
 <li><strong>定时发布</strong>：打开后选一个北京时间（默认一小时后），点「发布」文章进入定时状态——顶栏徽章显示「定时 月-日 时:分」，后台「文章」列表也会归到「定时」标签下。到点后 1 分钟内自动发布并推送 Telegram，前台在此之前完全不可见。取消定时：关掉开关再保存即回草稿</li>
 <li><strong>AI 生成</strong>：自愿申报开关（默认关）。本文由 AI 生成或 AI 深度参与创作时勾上，前台文章页的日期行会带「AI 生成」标注（对应《人工智能生成合成内容标识办法》的显式标识口径）；不勾选则一切照旧</li>
@@ -716,7 +716,7 @@ curl -X POST https://blog.xiaowuleyi.com/api/external/weibo \
 </tr>
 <tr>
 <td><strong>服务端插件</strong></td>
-<td>随内核运行的官方插件（发布同步 TG 频道 / 广场同步 / 评论 Webhook / 页脚自定义代码 / 通用出站 Webhook，启停在「插件」页）的配置项：评论 Webhook 地址、页脚自定义 HTML（挂件 / 徽章等，受 CSP 保护外部脚本不执行）、Buffer API Key 与渠道、<strong>广场地址与站点 Token</strong>（在官网广场 bloghao.com/plaza 登记站点拿到 Token 后填入并开启「广场同步」插件，发布文章/微博自动同步上广场，加密文与会员专属文不上；接好后可在「插件 → 广场同步 → 数据」看广场带来的曝光 / 点击 / 点赞趋势与回访量）；插件配置统一走「插件」页的「配置」按钮（新建插件不必再加专属设置项）。<strong>通用出站 Webhook</strong> 可把文章发布 / 更新 / 删除、微博发布 / 删除、新评论、备份完成七类事件自选推送到你的地址（可选 HMAC 签名）；开发新插件见 docs/PLUGINS.md，广场机制见 docs/PLAZA.md</td>
+<td>随内核运行的官方插件（发布同步 TG 频道 / 广场同步 / 评论 Webhook / 页脚自定义代码 / 通用出站 Webhook / <strong>飞书群机器人 / 企业微信群机器人 / Bark 推送 iOS</strong>——后三件是国内触达的留言提醒与备份通知，群机器人 Webhook 或 Bark Key 在「配置」里填即用，启停在「插件」页）的配置项：评论 Webhook 地址、页脚自定义 HTML（挂件 / 徽章等，受 CSP 保护外部脚本不执行）、Buffer API Key 与渠道、<strong>广场地址与站点 Token</strong>（在官网广场 bloghao.com/plaza 登记站点拿到 Token 后填入并开启「广场同步」插件，发布文章/微博自动同步上广场，加密文与会员专属文不上；接好后可在「插件 → 广场同步 → 数据」看广场带来的曝光 / 点击 / 点赞趋势与回访量）；插件配置统一走「插件」页的「配置」按钮（新建插件不必再加专属设置项）。<strong>通用出站 Webhook</strong> 可把文章发布 / 更新 / 删除、微博发布 / 删除、新评论、备份完成七类事件自选推送到你的地址（可选 HMAC 签名）；开发新插件见 docs/PLUGINS.md，广场机制见 docs/PLAZA.md</td>
 </tr>
 <tr>
 <td><strong>订阅与备份</strong></td>
@@ -779,8 +779,11 @@ curl -X POST https://blog.xiaowuleyi.com/api/external/weibo \
 <p><strong>外观变量（不改代码微调当前皮肤）</strong>：皮肤页下方的「外观变量」面板可以调当前主题的 7 处颜色、正文字体（衬线 / 黑体 / 自定义字体栈）、正文字号与<strong>圆角</strong>（0 = 直角风格），改动即时反映在旁边的预览卡片上，保存后全站生效、随时可恢复默认；只列出当前皮肤支持的项目，换皮肤后回来重调即可。</p>
 <p><strong>皮肤包与自定义 CSS</strong>：「皮肤市场」标签页收录<strong>皮肤包</strong>——一份完整的配色预设（含圆角档位），点「应用皮肤包」即刻换装（覆盖当前外观变量与自定义 CSS，应用前有确认）；也可以把皮肤包 JSON 粘贴导入（<code>{&quot;name&quot;:&quot;…&quot;,&quot;appearance&quot;:{…},&quot;css&quot;:&quot;…&quot;}</code>）。皮肤包自带或手工填写的<strong>自定义 CSS</strong> 会追加在主题样式之后全站生效（服务端净化：<code>@import</code>、脚本类内容不允许，<code>url()</code> 只收 https 与站内地址，≤ 8000 字符，花括号需配平），留空即不启用。</p>
 <h2 id="18-账号与安全">18. 账号与安全</h2><ul>
-<li><strong>改密码</strong>：设置页底部「账号」区，旧密码 + 新密码（≥ 8 位）</li>
-<li><strong>忘记密码</strong>：见 <a href="deploy.html">DEPLOY.md</a>「日常运维备忘」，一条 SQL 清空用户后重新创建，文章数据不受影响</li>
+<li><strong>改密码</strong>：设置页底部「账号」区，旧密码 + 新密码（≥ 8 位）；改完其他设备的登录会话自动全部失效（当前设备不受影响）</li>
+<li><strong>两步验证（TOTP）</strong>：设置页「账号」下方的「两步验证」卡，点「开始绑定」用 Google Authenticator / 1Password / 微软 Authenticator 等验证器扫二维码（扫不了就手动输入密钥），输一次 6 位码确认即开启。开启后每次登录除了密码还要输当前验证码（±1 个时间窗内有效，手机时间要准）。关闭需输入登录密码确认。绑定页的密钥只显示一次——换手机先关闭再重新绑定</li>
+<li><strong>活跃会话管理</strong>：两步验证卡下方列出当前登录中的所有设备（登录时间 + 当前设备标识），看到不认识的就「撤销」——即刻生效，那台设备下次操作被踢回登录页；当前设备不能在这里自撤（退出请用侧栏「退出」）</li>
+<li><strong>登录失败告警</strong>：配置了 Telegram 机器人后，后台登录失败（密码错 / 验证码错）会推送到你的 TG——同一 IP 每 10 分钟最多提醒 1 条，防止被爆破刷屏；完全静默说明 TG 未配置或没触发失败</li>
+<li><strong>忘记密码</strong>：见 <a href="deploy.html">DEPLOY.md</a>「日常运维备忘」，一条 SQL 清空用户后重新创建，文章数据不受影响（清空用户不会丢两步验证设置——新管理员需重新绑定）</li>
 <li><strong>登录态</strong>：30 天有效，过期重新登录即可</li>
 <li>你可以放心把后台地址告诉朋友——他们只能看到登录页；「创建管理员」入口只在库里没有任何用户时开放</li>
 </ul>
@@ -806,6 +809,13 @@ npx wrangler r2 object get xwblog-images/ --file=?   # 图片按需从媒体库�
 <li><strong>导出 WordPress WXR</strong>：<code>xwblog-wxr-&lt;日期&gt;.xml</code>，WordPress / emlog 等系统的标准导入格式（含 HTML 正文、发布状态、分类与标签）；微博不进 WXR，用 Markdown 包携带。</li>
 </ul>
 <p>数据始终是你的：SQL 备份（上面）、Markdown 包、WXR 三条路，随时搬家不留钳制。</p>
+<p><strong>从 WordPress 迁入（WXR 导入，后台「设置 → 数据导出 → WordPress 导入」）</strong>：换博客系统的主要入口。在 WordPress「工具 → 导出」下载 WXR 文件上传即可——<strong>文章 / 独立页面 / 评论 / 分类与标签</strong>一并进来，<strong>保留原发布状态与发布时间</strong>（已发布的照常发布、草稿归草稿、定时中的保持定时、「私密」与「待审核」归草稿从严处理、回收站里的不导入）；带访问密码的文章继续上锁（本站重新做单向哈希，密码不变）。几点要知道：</p>
+<ul>
+<li><strong>图片自动转存</strong>：导入完成后自动分批把 WP 站内图片抓进你的图床并改写正文与封面引用（单次上限 300 张；源站防盗链导致抓取失败的图保留原链，可手动下载后重传）。</li>
+<li><strong>单次上限</strong>：单文件 ≤ 20MB、文章 ≤ 500 篇、页面 ≤ 100 个、带密码文 ≤ 20 篇——更大的博客在 WordPress 导出时「按作者 / 日期」分卷，分多次导入。</li>
+<li><strong>slug 冲突自动加序号</strong>；<strong>重复导入会产生重复内容</strong>——导入是「追加」不是「覆盖」，重跑前想清楚。</li>
+<li>导入不触发发布通知（Telegram / 广场同步都安静），搬完家自己去前台看看。</li>
+</ul>
 <p><strong>整站搬家（一键打包整站 + 一键还原，后台「设置 → 数据导出」下方）</strong>：</p>
 <p>换服务器、换域名、重新部署一个新实例时用这个——把<strong>整站原样</strong>打成一个包，到新站一键还原：</p>
 <ul>

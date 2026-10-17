@@ -10,6 +10,7 @@ const state = {
   needsSetup: false,
   settings: null,
   demo: false, // 演示站模式（/auth/state 返回 demo: true）：登录页公示演示账号、禁用改密码与闭站开关
+  needsTotp: false, // 两步验证已开启（/auth/state 返回，B13）：登录表单预显验证码框
 }
 
 /* 微博编辑态：null = 新建；点「编辑」后暂存，离开微博页时清空 */
@@ -185,6 +186,12 @@ let navSeq = 0
 let pendingRoute = null
 
 /* ---------------- 登录 / 初始化 ---------------- */
+// PWA 可安装（C10）：注册极简 Service Worker（只透传不缓存——「改完即生效」不破）
+// 注册失败静默（file:// 或老浏览器），安装资格由 manifest + 图标满足
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  navigator.serviceWorker.register('/admin/sw.js').catch(() => {})
+}
+
 function authView(mode) {
   pendingRoute = null // 登录态下不允许任何迟到的 shell 视图渲染
   const isSetup = mode === 'setup'
@@ -202,6 +209,7 @@ function authView(mode) {
     <form id="auth-form">
       <div class="auth-field"><label>用户名</label><input class="input" name="username" autocomplete="username" placeholder="2-24 位字母、数字、_ 或 -" required></div>
       <div class="auth-field"><label>密码</label><input class="input" type="password" name="password" autocomplete="${isSetup ? 'new-password' : 'current-password'}" placeholder="${isSetup ? '至少 8 位' : '输入密码'}" required></div>
+      ${!isSetup && state.needsTotp ? '<div class="auth-field"><label>两步验证码</label><input class="input" name="totp" inputmode="numeric" autocomplete="one-time-code" placeholder="验证器 App 里的 6 位数字" maxlength="6"></div>' : ''}
       ${isSetup ? '<div class="auth-field"><label>昵称（可选）</label><input class="input" name="displayName" placeholder="显示在文章作者位"></div>' : ''}
       <button class="btn btn-primary auth-btn" type="submit">${isSetup ? '创建并进入' : '登 录'}</button>
       <div class="auth-err" id="auth-err"></div>
@@ -222,6 +230,7 @@ function authView(mode) {
     btn.disabled = true
     try {
       const body = { username: f.username.value.trim(), password: f.password.value }
+      if (!isSetup && f.totp) body.totp = f.totp.value.trim()
       if (isSetup) body.displayName = f.displayName.value.trim()
       const d = await api(isSetup ? '/auth/setup' : '/auth/login', { method: 'POST', body })
       state.user = d.user
@@ -3442,6 +3451,21 @@ async function viewSettings() {
         </div>
       </div>
     </div>
+
+    <div class="panel" style="padding:20px;">
+      <div class="form-section"><h3>两步验证（TOTP）</h3><div class="sec-desc">给管理员登录再加一道锁：开启后每次登录除了密码还要输验证器 App 里的 6 位数字码（Google Authenticator / 1Password / 微软 Authenticator 等都支持）。密钥只在绑定时显示一次，换手机先关闭再重新绑定。</div>
+        <div id="totp-box">${state.demo ? '演示站不提供两步验证。' : s.totpEnabled === '1'
+          ? `<div class="totp-status">✅ 两步验证已开启。关闭需输入登录密码确认。</div>
+             <div class="form-row" style="margin-top:8px;"><div class="form-item"><input class="input" type="password" id="totp-disable-pw" placeholder="登录密码确认" autocomplete="current-password"></div>
+             <div class="form-item" style="flex:0 0 auto;align-self:flex-end;"><button class="btn" id="btn-totp-disable">关闭两步验证</button></div></div>`
+          : `<div class="totp-status">未开启。登录只验密码——建议开启。</div>
+             <div class="form-row" style="margin-top:8px;"><button class="btn" id="btn-totp-setup">开始绑定</button></div>
+             <div id="totp-bind" hidden style="margin-top:12px;"></div>`}</div>
+      </div>
+      <div class="form-section" style="margin-top:14px;"><h3>活跃会话</h3><div class="sec-desc">当前登录中的设备——看到不认识的就撤销（即刻生效，那台设备下次操作被踢回登录页）。改密码后其他设备自动全部失效。</div>
+        <div id="session-list" class="sec-desc">加载中…</div>
+      </div>
+    </div>
     </div>
 
     <div class="stab-pane" data-pane="social" hidden>
@@ -3603,6 +3627,15 @@ async function viewSettings() {
         <div class="fav-row">
           <a class="btn" href="/api/admin/export/markdown" download>导出 Markdown 包</a>
           <a class="btn" href="/api/admin/export/wxr" download>导出 WordPress WXR</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" style="padding:20px;">
+      <div class="form-section"><h3>WordPress 导入</h3><div class="sec-desc">从 WordPress 迁移过来：上传后台「工具 → 导出」得到的 WXR 文件，文章 / 独立页面 / 评论 / 分类与标签一并进来，<b>保留原发布状态与发布时间</b>；带访问密码的文章继续上锁，定时中的文章保持定时。导入完成后自动分批把 WP 站内图片转存进你的图床并改写正文引用（源站防盗链导致转存失败的图保留原链）。slug 冲突自动加序号；<b>重复导入会产生重复内容</b>；导入不触发发布通知。</div>
+        <div class="fav-row">
+          <button class="btn" id="btn-wxr-import" type="button">选择 WXR 文件并导入</button>
+          <span class="sec-desc" id="wxr-status">单文件 ≤ 20MB；文章 ≤ 500 篇 / 带密码文 ≤ 20 篇 / 图片 ≤ 300 张，更大的博客请在 WordPress「按作者 / 日期」分卷导出</span>
         </div>
       </div>
     </div>
@@ -3835,6 +3868,83 @@ async function viewSettings() {
     }
   })
 
+  /* ---- 两步验证（B13）：绑定 / 关闭 / 会话管理 ---- */
+  const totpSetupBtn = document.getElementById('btn-totp-setup')
+  if (totpSetupBtn) {
+    totpSetupBtn.addEventListener('click', async () => {
+      totpSetupBtn.disabled = true
+      try {
+        const d = await api('/admin/totp/setup', { method: 'POST' })
+        const box = document.getElementById('totp-bind')
+        box.hidden = false
+        box.innerHTML = `<div class="totp-bind">${d.qrSvg ? `<div class="totp-qr">${d.qrSvg}</div>` : ''}
+          <div class="totp-key">扫不了码就手动输入密钥：<code>${esc(d.secret)}</code>（只显示这一次）</div>
+          <div class="totp-verify form-row" style="margin-top:8px;"><div class="form-item"><input class="input" id="totp-code" inputmode="numeric" maxlength="6" placeholder="输入 App 里的 6 位码验证"></div>
+          <div class="form-item" style="flex:0 0 auto;align-self:flex-end;"><button class="btn btn-primary" id="btn-totp-enable">确认开启</button></div></div></div>`
+        document.getElementById('btn-totp-enable').addEventListener('click', async () => {
+          const btn = document.getElementById('btn-totp-enable')
+          btn.disabled = true
+          try {
+            await api('/admin/totp/enable', { method: 'POST', body: { code: document.getElementById('totp-code').value.trim() } })
+            toast('两步验证已开启 ✅ 下次登录需要输验证码')
+            navigate()
+          } catch (e) {
+            toast(e.message, true)
+            btn.disabled = false
+          }
+        })
+      } catch (e) {
+        toast(e.message, true)
+      } finally {
+        totpSetupBtn.disabled = false
+      }
+    })
+  }
+  const totpDisableBtn = document.getElementById('btn-totp-disable')
+  if (totpDisableBtn) {
+    totpDisableBtn.addEventListener('click', async () => {
+      const pw = document.getElementById('totp-disable-pw').value
+      if (!pw) return toast('输入登录密码确认关闭', true)
+      totpDisableBtn.disabled = true
+      try {
+        await api('/admin/totp/disable', { method: 'POST', body: { password: pw } })
+        toast('已关闭两步验证')
+        navigate()
+      } catch (e) {
+        toast(e.message, true)
+        totpDisableBtn.disabled = false
+      }
+    })
+  }
+  const sessEl = document.getElementById('session-list')
+  if (sessEl) {
+    try {
+      const d = await api('/admin/sessions')
+      if (!d.sessions || !d.sessions.length) {
+        sessEl.textContent = '没有活跃会话。'
+      } else {
+        sessEl.innerHTML = d.sessions
+          .map((x) => `<div class="sess-row"><span>${x.isCurrent ? '<b>本设备（当前会话）</b>' : '其他设备'} · 登录于 ${fmtDateTime(x.createdAt)}</span>${x.isCurrent ? '' : `<button class="btn sess-kick" data-kick="${esc(x.tokenHash)}">撤销</button>`}</div>`)
+          .join('')
+        sessEl.querySelectorAll('[data-kick]').forEach((b) =>
+          b.addEventListener('click', async () => {
+            b.disabled = true
+            try {
+              await api('/admin/sessions', { method: 'DELETE', body: { tokenHash: b.getAttribute('data-kick') } })
+              toast('已撤销该会话')
+              navigate()
+            } catch (e) {
+              toast(e.message, true)
+              b.disabled = false
+            }
+          })
+        )
+      }
+    } catch {
+      sessEl.textContent = '会话列表加载失败。'
+    }
+  }
+
   const tokenInput = document.getElementById('st-externalToken')
   tokenInput.addEventListener('click', () => tokenInput.select()) // 事件绑定（CSP 禁内联脚本）
   document.getElementById('btn-token-gen').addEventListener('click', async () => {
@@ -3926,6 +4036,61 @@ async function viewSettings() {
     btn.disabled = false
     btn.textContent = '立即备份'
   })
+
+  /* ---- WordPress 导入（B5 搬家导入工具）----
+   * 两步：上传 WXR 一次性进正文（文章 / 页面 / 评论 / 分类标签，保留原状态与时间），
+   * 然后前端逐批驱动图片转存（每批 10 张，服务端转存后全局替换正文 / 封面旧地址）。
+   * WXR 是 XML 原文，直调 fetch（api() 会 JSON 编码 body）；重复导入会产生重复内容。 */
+  const wxrBtn = document.getElementById('btn-wxr-import')
+  if (wxrBtn) {
+    wxrBtn.addEventListener('click', () => {
+      pickFiles('.xml,text/xml,application/xml', false, (files) => runWxrImport(files[0]))
+    })
+  }
+
+  async function runWxrImport(file) {
+    const statusEl = document.getElementById('wxr-status')
+    if (!file) return
+    wxrBtn.disabled = true
+    try {
+      statusEl.textContent = `解析中（${(file.size / 1024 / 1024).toFixed(1)}MB，大文件需要一会儿）…`
+      const text = await file.text()
+      const res = await fetch('/api/admin/import/wxr', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'text/xml' },
+        body: text,
+      })
+      const r = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(r.error || '导入失败')
+      const rep = r.report || {}
+      const parts = [`文章 ${rep.posts || 0} 篇 · 页面 ${rep.pages || 0} 个 · 评论 ${rep.comments || 0} 条`]
+      if (rep.publishedNoTime) parts.push(`${rep.publishedNoTime} 篇无原发布时间已按导入时间落库`)
+      if (rep.skipped && rep.skipped.length) parts.push(`跳过 ${rep.skipped.length} 篇（${rep.skipped.slice(0, 3).map((s) => `「${s.title}」${s.reason}`).join('；')}${rep.skipped.length > 3 ? ' 等' : ''}）`)
+      const imgs = r.images || []
+      if (!imgs.length) {
+        statusEl.textContent = parts.join('；')
+        toast('导入完成 ✅')
+        return
+      }
+      let moved = 0
+      const failed = []
+      for (let i = 0; i < imgs.length; i += 10) {
+        statusEl.textContent = `${parts.join('；')}；转存图片 ${Math.min(i + 10, imgs.length)}/${imgs.length}…`
+        const d = await api('/admin/import/wxr/step', { method: 'POST', body: { urls: imgs.slice(i, i + 10) } })
+        moved += (d.moved || []).length
+        failed.push(...(d.failed || []))
+      }
+      parts.push(`图片转存 ${moved}/${imgs.length} 张${failed.length ? `（${failed.length} 张失败保留原链：多为源站防盗链，可手动下载后重传）` : ''}`)
+      statusEl.textContent = parts.join('；')
+      toast('导入完成 ✅')
+    } catch (e) {
+      statusEl.textContent = '导入没有完成——' + (e.message || '未知错误')
+      toast(e.message, true)
+    } finally {
+      wxrBtn.disabled = false
+    }
+  }
 
   /* ---- 整站搬家（B26）：一键导出整站包 / 一键还原到空站 ----
    * 还原是「分步驱动」：start 拿到步骤清单（每张表的分片 + 每批图片），前端循环 step——
@@ -4368,6 +4533,7 @@ async function boot() {
     state.user = st.user
     state.needsSetup = st.needsSetup
     state.demo = !!st.demo
+    state.needsTotp = !!st.needsTotp
   } catch {
     state.user = null
   }

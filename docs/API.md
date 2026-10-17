@@ -120,7 +120,7 @@ AI 可获取面（`src/llms.ts`，`text/plain; charset=utf-8`，`public, max-age
 ## 认证
 
 ### GET /api/auth/state
-`{"needsSetup": true, "user": null}` —— `needsSetup=true` 表示尚无任何用户，可调用 setup。
+`{"needsSetup": true, "user": null}` —— `needsSetup=true` 表示尚无任何用户，可调用 setup。开启两步验证后多 `needsTotp: true`（登录表单据此预显「两步验证码」输入框；登录 Body 需带 `totp` 6 位码，`±1` 时间窗内有效）。
 
 ### POST /api/auth/setup （仅首次）
 ```json
@@ -179,7 +179,7 @@ AI 可获取面（`src/llms.ts`，`text/plain; charset=utf-8`，`public, max-age
 | POST | `/api/admin/posts` | 新建 |
 | GET | `/api/admin/posts/lookup?q=关键词&page=1` | 站内文章选择器（编辑器「插入链接 → 站内文章」）：仅已发布，轻出参 `{items:[{id, slug, title, summary, cover, published_at, hasPassword, minTier}], total, page, totalPages}`，无正文无口令；**注册在 `/:id` 之前**（否则 lookup 被 id 参数吞掉） |
 | GET | `/api/admin/posts/:id` | 详情（含 content、categoryId） |
-| PUT | `/api/admin/posts/:id` | 更新（autosave 用；已发布时间不会被草稿保存抹掉）。**缺键即保留**：Body 里没出现的字段（content/tags/categoryId/title 等）一律沿用旧值——列表页状态切换只发 `{status}` 不会误清正文；显式传空串/空数组/`null` 才是清空 |
+| PUT | `/api/admin/posts/:id` | 更新（autosave 用；已发布时间不会被草稿保存抹掉）。**改 slug 时旧值自动追加进 `old_slugs`**（去重、上限 20，B22）——前台旧地址此后 301 到新地址（仅现存已发布且可见窗口内命中，回收站 / 草稿 / 窗口外保持 404）。**缺键即保留**：Body 里没出现的字段（content/tags/categoryId/title 等）一律沿用旧值——列表页状态切换只发 `{status}` 不会误清正文；显式传空串/空数组/`null` 才是清空 |
 | POST | `/api/admin/posts/:id/pin` | Body `{pinned:true/false}` |
 | DELETE | `/api/admin/posts/:id` | 删除：**移入回收站**（软删，30 天后由 cron 自动彻底清除；评论与分类关联保留，恢复时一并跟回；彻底删除见下方「回收站」） |
 | GET | `/api/admin/tags` | 全站标签聚合（编辑器补全用，见下方「标签」） |
@@ -322,6 +322,12 @@ AI 可获取面（`src/llms.ts`，`text/plain; charset=utf-8`，`public, max-age
 ### 设置 / 账号 / 工具
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| POST | `/api/admin/totp/setup` | 开始绑定两步验证（B13）：生成新 secret 存 `totpSecretPending`（已开启状态下重新绑定不降级，旧 secret 在 enable 成功前继续生效），返回 `{secret, uri(otpauth://), qrSvg(内联 SVG)}`——密钥只此一次回显；限频 5 次/分钟/IP |
+| POST | `/api/admin/totp/enable` | Body `{code}`：`verifyTotp(pending, code)`（±1 窗口、恒时比较）通过后 `totpSecret=pending`、`totpEnabled='1'`、清 pending；未绑定或码不对 400。登录端点此后强制二段校验 |
+| POST | `/api/admin/totp/disable` | Body `{password}`：校验登录密码后清 `totpSecret` / `totpEnabled` / pending；密码错 400 |
+| GET | `/api/admin/sessions` | 当前管理员的活跃会话 `{sessions:[{tokenHash(不可逆，作撤销标识), isCurrent, createdAt, expiresAt}]}`（token 落库即 SHA-256，出参无重放风险） |
+| DELETE | `/api/admin/sessions` | Body `{tokenHash}`：撤销该设备会话（限定 user_id；当前会话拒绝自撤 400）——「改密码踢其他设备」之外的按台粒度管理 |
+
 | GET / PUT | `/api/admin/settings` | 可写键：`siteName, siteDescription, siteUrl（http(s) scheme 校验，非法整体 400；留空 = 回退当前访问域名）, siteMode（blog-weibo/weibo-blog/blog/weibo 四选一，脏值回退默认）, footerText, avatarUrl, faviconUrl, ogImageDefault, theme, allowComments, moderateComments, showCommentRegion（评论 IP 属地展示开关，默认 0；采集无条件，见 /api/public/comments）, notifyNewComment, rssFullText, backupEnabled, postsPerPage, about（legacy，已由「页面」承载）, pluginsDisabled, serverPluginsDisabled（服务端插件停用名单）, serverPluginConfig（服务端插件配置 JSON：{插件id:{字段:值}}，顶层键必须是注册插件、字段键必须在其 configFields 登记内、值字符串 ≤ 500，插件 configValidate 语义校验不过整体 400）, appearance（主题外观变量 JSON，非法整体 400）, customCss（皮肤包自定义 CSS，样式安检门净化：@import 与脚本类内容拒绝、url() 只收 https 与站内相对或 data:image|font、花括号配平、≤ 8000 字符，非法整体 400）, siteGrayscale, siteClosed, siteClosedMessage, siteNoindex（全站 noindex 开关）, membersEnabled（会员体系总开关）, onboarding/onboardingManual（新手引导记账位：`onboarding` 由 `/api/auth/setup` 首装成功时播种 `'1'`，后台概览页据此显示引导清单卡，置 `'0'` 即完成/跳过且不再显示；`onboardingManual` 记录「使用手册」已打开；设置页「保存全部」不含这两键）, rankTopN（/rank 展示条数 1-50）, turnstileSiteKey/turnstileSecret（注册人机验证，两键成对启用否则整体 400）, edition（zh/en，重新开启 en 即重置回退状态）, tgChannelChatId, commentWebhookUrl（公网 http(s) 校验）, footerHtmlCode（≤5000 字，管理员信任级 HTML）, bufferAccessToken/bufferChannelId（微博同步 Buffer）, plazaEndpoint（公网 https 校验）/plazaToken（广场同步）, externalToken, telegramBotToken, telegramAllowFrom, telegramWebhookSecret, verifyMetas（站点验证 meta：一行一个 meta 标签，name 走白名单、取值形态受限，非法整体 400）, analyticsScript（统计脚本：https 脚本地址或 script 片段，内联脚本体与白名单外属性拒绝）, robotsExtra（robots.txt 追加段，剥控制字符、限 2000 字符）, aiPolicy（AI 抓取策略三档：`allow` 默认 / `seek` 只许检索引用不许训练 / `deny` 全部拒绝；写进 robots.txt 的 AI 声明段 + `Content-signal` 行，**默认档输出与历史逐字节一致**；三值白名单脏值整体 400，渲染端 `readAiPolicy` 脏值兜底当 allow）, contentVisibleRange（站点可见窗口：`''` 全部可见默认 / `3d` / `1m` / `6m` / `1y`，白名单外整体 400——窗口外内容对游客与会员彻底不可见，防泄漏清单见 AGENTS.md「站点可见窗口」节）, updateIgnoredVersion（更新中心「保持当前版本」记账位：`x.y.z` 形态，脏值清空；出现更高版本自动失效重新提示）`；`theme` 必须是已注册主题 id；`avatarUrl`/`faviconUrl`/`ogImageDefault` 只接受站内 `/images/` 与 `http(s)` 外链；`pluginsDisabled`/`serverPluginsDisabled` 为逗号分隔的插件 id（仅字母/数字/`_`/`-`）；`siteGrayscale`/`siteClosed`/`siteNoindex`/布尔开关为 `1`/`0`（闭站时公开页面与公开 API 一律 503，白名单见 src/closed.ts，已登录管理员不受影响）；`siteClosedMessage` ≤1000 字；`externalToken`/`telegramBotToken`/`telegramWebhookSecret`/`commentWebhookUrl`/`bufferAccessToken`/`plazaToken`/`turnstileSecret` 为敏感项，GET 与 PUT 的响应一律打码（`••••••••`），明文只在生成时返回一次，PUT 收到打码占位符视为保持原值；`verifyMetas` / `analyticsScript` 存库为结构化 JSON，GET 与 PUT 响应回显成「可粘贴形态」（与提交格式同形，可原样改回再存），渲染时按结构化值重放——统计脚本域自动进 CSP（`script-src` + `connect-src`），验证 meta 与预取声明（Speculation Rules）注入 head；`robotsExtra` 附在内置 robots 段之后（`GET /robots.txt`，演示站与全站 noindex 固定整站 Disallow） |
 | PUT | `/api/admin/password` | Body `{oldPassword, newPassword}`（8-64 位） |
 | POST | `/api/admin/tools/md` | Body `{md}` → `{html}`，Markdown 渲染 |
@@ -362,6 +368,12 @@ AI 可获取面（`src/llms.ts`，`text/plain; charset=utf-8`，`public, max-age
 | POST | `/api/admin/backup` | 手动触发一次全量备份（与每晚 Cron 同一逻辑）：全部业务表导成 JSON 存进 R2 `backups/` 目录，返回 `{ok, key, bytes}`（开关关闭时 `skipped:true`）。结果同时写入设置 `lastBackupAt` / `lastBackupKey` / `lastBackupBytes`。Cron 由 wrangler.jsonc `triggers.crons` 配置（北京时间 00:30），失败时经 Telegram 提醒站长 |
 | GET | `/api/admin/export/markdown` | 下载 Markdown 包 zip：`posts/*.md`（YAML front-matter 含 title/slug/date/status/tags/category/cover/summary，正文 HTML→MD）、`weibo.md`、`pages/*.md`、`images/…`（正文/封面/微博引用的站内图，从 R2 流式打包）、`manifest.json`（含 missingImages 清单）。未被引用的图床文件不打包 |
 | GET | `/api/admin/export/wxr` | 下载 WordPress WXR 1.2 单文件：文章（HTML 正文、publish/draft 状态、分类与标签），供 WordPress / emlog 导入器使用；微博不进 WXR |
+
+### WordPress 导入（B5：WXR 1.2 迁入，src/import-wxr.ts）
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/admin/import/wxr` | Body = WXR 文件原文（`text/xml`，≤ 20MB，走 30MB 上传档）。解析映射后一次性写入：文章（保留 `wp:status` 与原发布时间；publish→published / future→scheduled / draft·pending·private→draft / trash·inherit 跳过）、独立页面、评论（approved 原样、待审进待审、spam 不导入）、分类与标签（缺失自动建）；`wp:post_password` 经 `hashPostPassword` 重新哈希上锁；slug 冲突自动加序号（与 uniqueSlugIn 同口径含回收站占用）；正文一律 `sanitizeHtml` 落库；单篇正文 > 1MB 跳过并计入 `report.skipped`。**合并式导入**（不要求空站，重复导入会产生重复内容）；**不触发发布广播**（firePostPublished，防 TG 轰炸）。上限整体 400：500 篇 / 100 页面 / 20 篇密码文 / 300 张图。返回 `{ok, report:{posts,pages,comments,categories,skipped,publishedNoTime}, images:[url…], batches}`。限频 3 次/10 分钟/IP，演示站 404 |
+| POST | `/api/admin/import/wxr/step` | Body `{urls:[…]}`（≤10 个 http(s) 地址）：逐张 `transferImage` 转存进图床，成功后全局替换 posts / pages 正文与封面里的旧地址；返回 `{moved:[{from,to}], failed:[url]}`。前端循环驱动（Workers 子请求预算）；限频 30 次/10 分钟/IP，演示站 404 |
 
 ### 整站包（B26：一键导出整站 / 一键还原到空站）
 

@@ -1265,6 +1265,8 @@ ${
 
 ${showcaseCardHtml()}
 
+${showcaseCardHtml()}
+
 <div class="card fade fade-2">
   <h2>开通新网站</h2>
   <form method="post" action="/create">

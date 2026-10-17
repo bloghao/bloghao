@@ -21,6 +21,7 @@ import {
   safeEqual,
   SESSION_COOKIE,
   sessionCookie,
+  tokenHash,
   memberSessionCookie,
 } from './auth'
 import { verifyTurnstile } from './turnstile'
@@ -123,6 +124,19 @@ import { sanitizeHtml } from './sanitize'
 import { cleanupUnreferenced, backfillHashes, mergeDuplicate, runAudit } from './audit'
 import { imageExtOf, MAX_REMOTE_IMAGES, MAX_UPLOAD_BYTES, saveUpload, sniffImageExt, sniffUploadExt, transferImage } from './store'
 import { hashPostPassword } from './protect'
+import { generateTotpSecret, totpProvisioningUri, verifyTotp } from './totp'
+import { qrMatrix } from './qrcode'
+import { notifyAdminText } from './external'
+import {
+  IMPORT_IMAGE_BATCH,
+  mapWxrImport,
+  MAX_IMPORT_IMAGES,
+  MAX_IMPORT_PAGES,
+  MAX_IMPORT_PASSWORDS,
+  MAX_IMPORT_POSTS,
+  MAX_WXR_BYTES,
+  parseWxr,
+} from './import-wxr'
 import { listTrash, restorePostStatus, trashTable, type TrashTable } from './trash'
 import { classifyBrowser, classifyDevice, cleanPath, cleanRef, cleanTitle, cleanVid, getVisitStats, recordVisit } from './stats'
 import { getBotStats } from './bots'
@@ -130,7 +144,7 @@ import { fetchLinkMeta, fetchableUrl } from './linkmeta'
 import { BROWSER_UA, buildCardHtml, coverProxyHostOk, coverReferer, fetchDoubanDetail, probeRelay, resolveCardCover, sanitizeMediaItem, searchMedia, subjectIdFromUrl, validateRelay, type MediaItem } from './douban'
 import { THEMES } from './themes/registry'
 import type { CommentRow, Env, MemberRow, MemberTier, PostRow, SessionUser } from './types'
-import { clampInt, cleanDisabledPlugins, cleanNickname, cleanSlug, excerpt, extractWeiboTopics, fmtDateCN, isDemo, isValidQQ, jsonItemLikePattern, LIST_RANGES, listRangeCutoff, nicknameCooldown, normalizeLinkUrl, siteVisibleCutoff, slugify } from './utils'
+import { appendOldSlug, clampInt, cleanDisabledPlugins, cleanNickname, cleanSlug, excerpt, extractWeiboTopics, fmtDateCN, isDemo, isValidQQ, jsonItemLikePattern, LIST_RANGES, listRangeCutoff, nicknameCooldown, normalizeLinkUrl, siteVisibleCutoff, slugify } from './utils'
 
 type AppEnv = { Bindings: Env; Variables: { user: SessionUser } }
 
@@ -159,7 +173,7 @@ const BODY_LIMIT_BUNDLE_BYTES = 100 * 1024 * 1024
  * 2MB 的普通限额预检——超过 2MB 的视频 / 大图 / 开放接口配图直接 413（前端只看到「上传失败」）。
  * 2026-10-13 站长上传 20MB 视频失败暴露：此前没有 >2MB 请求体的测试，所以一路潜伏到线上。
  * 冒烟「上传体积预检」用例守着（3MB mp4 必须 200，26MB 必须 413）。 */
-const UPLOAD_PATH_PREFIXES = ['/api/admin/upload', '/api/admin/og-image', '/api/external/weibo']
+const UPLOAD_PATH_PREFIXES = ['/api/admin/upload', '/api/admin/og-image', '/api/external/weibo', '/api/admin/import/wxr']
 /** 整站包上传：独立档位（比普通上传高），同样必须写全前缀 */
 const BUNDLE_PATH_PREFIXES = ['/api/admin/bundle/upload']
 api.use('*', async (c, next) => {
@@ -191,9 +205,10 @@ api.get('/health', (c) => c.json({ ok: true, time: Date.now() }))
 
 /* ---------------- 认证 ---------------- */
 api.get('/auth/state', async (c) => {
-  const [user, n] = await Promise.all([getSessionUser(c.env.DB, c.req.raw), countUsers(c.env.DB)])
-  // demo 标记给后台前端用：登录页公示演示账号、禁用改密码与闭站开关
-  return c.json({ needsSetup: n === 0, user, demo: isDemo(c.env) })
+  const [user, n, settings] = await Promise.all([getSessionUser(c.env.DB, c.req.raw), countUsers(c.env.DB), getSettings(c.env.DB)])
+  // demo 标记给后台前端用：登录页公示演示账号、禁用改密码与闭站开关；
+  // needsTotp（B13）驱动登录表单预显「两步验证码」输入框（开了 TOTP 才显示，别让全员看到多余框）
+  return c.json({ needsSetup: n === 0, user, demo: isDemo(c.env), needsTotp: settings.totpEnabled === '1' })
 })
 
 api.post('/auth/setup', async (c) => {
@@ -238,10 +253,27 @@ api.post('/auth/setup', async (c) => {
   }
 })
 
+/** 登录失败 TG 告警（B13）：每 IP 10 分钟最多 1 条防爆破刷屏；TG 未配置时 notifyAdminText 内部静默；
+ *  异步发送不阻塞登录响应。用户名来自请求体（截断 40），纯文本消息无注入面 */
+function alertLoginFailure(env: Env, ip: string, username: string): void {
+  if (!rateLimit(`login-alert:${ip}`, 1, 10 * 60_000)) return
+  void notifyAdminText(env, `⚠️ 后台登录失败：用户名「${String(username || '').slice(0, 40)}」IP ${ip}。若非本人操作，请改密码或到「设置 → 两步验证」加固`).catch(() => {})
+}
+
+/** TOTP 配对二维码（B13）：qrMatrix（src/qrcode.ts 零依赖实现）→ 内联 SVG，随 setup 一次性回显 */
+function qrSvgData(text: string): string {
+  const m = qrMatrix(text)
+  if (!m) return ''
+  const n = m.length
+  let path = ''
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (m[y][x]) path += `M${x} ${y}h1v1h-1z`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges" width="180" height="180"><rect width="${n}" height="${n}" fill="#ffffff"/><path d="${path}" fill="#211d19"/></svg>`
+}
+
 api.post('/auth/login', async (c) => {
   const ip = clientIp(c.req.raw)
   if (!rateLimit(`login:${ip}`, 10, 10 * 60_000)) return jsonError('尝试次数过多，请 10 分钟后再试', 429)
-  const body = await c.req.json<{ username?: string; password?: string }>().catch(() => null)
+  const body = await c.req.json<{ username?: string; password?: string; totp?: string }>().catch(() => null)
   const username = (body?.username || '').trim()
   const password = body?.password || ''
   const user = await c.env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(username).first<{
@@ -255,6 +287,15 @@ api.post('/auth/login', async (c) => {
   if (user) {
     const { hash } = await hashPassword(password, user.salt)
     if (safeEqual(hash, user.password_hash)) {
+      // 两步验证（B13）：密码验证通过之后、会话签发之前——路径唯一不可绕过；
+      // 登录页由 /auth/state 的 needsTotp 预显验证码框，这里只认 6 位码
+      const totpSettings = await getSettings(c.env.DB)
+      if (totpSettings.totpEnabled === '1' && totpSettings.totpSecret) {
+        if (!(await verifyTotp(totpSettings.totpSecret, body?.totp || ''))) {
+          alertLoginFailure(c.env, ip, username)
+          return jsonError('两步验证码不对', 401)
+        }
+      }
       const token = await createSession(c.env.DB, user.id)
       c.header('Set-Cookie', sessionCookie(token))
       return c.json({
@@ -266,6 +307,7 @@ api.post('/auth/login', async (c) => {
     // 用户不存在也跑一次等开销的哈希：响应耗时对齐，防时序侧信道枚举用户名
     await hashPassword(password, 'timing-equalizer-salt-0000')
   }
+  alertLoginFailure(c.env, ip, username)
   return jsonError('用户名或密码错误', 401)
 })
 
@@ -516,6 +558,72 @@ api.route('/admin/export', exportRoutes)
 api.route('/admin/external', adminExternalRoutes)
 api.route('/external', externalRoutes)
 api.route('/telegram', telegramRoutes)
+
+/* ---------------- 两步验证 + 活跃会话（B13 管理员安全包） ---------------- */
+
+api.post('/admin/totp/setup', async (c) => {
+  const user = c.get('user')
+  if (!rateLimit(`totp-setup:${clientIp(c.req.raw)}`, 5, 60_000)) return jsonError('操作太频繁，请稍后再试', 429)
+  const secret = generateTotpSecret()
+  // 只写 pending：已开启状态下重新绑定不降级（旧 secret 在 enable 成功前继续生效）；
+  // saveSettings 自动换代页缓存 + invalidateSharedSettings（AGENTS「写了 settings 就要失效缓存」）
+  await saveSettings(c.env.DB, { totpSecretPending: secret })
+  const uri = totpProvisioningUri(secret, user.username)
+  return c.json({ ok: true, secret, uri, qrSvg: qrSvgData(uri) })
+})
+
+api.post('/admin/totp/enable', async (c) => {
+  if (!rateLimit(`totp-enable:${clientIp(c.req.raw)}`, 5, 60_000)) return jsonError('操作太频繁，请稍后再试', 429)
+  const body = await c.req.json<{ code?: string }>().catch(() => null)
+  const s = await getSettings(c.env.DB)
+  if (!s.totpSecretPending) return jsonError('请先点「开始绑定」生成密钥')
+  if (!(await verifyTotp(s.totpSecretPending, body?.code || ''))) return jsonError('验证码不对——请确认手机时间已同步，并用绑定页的密钥重算', 400)
+  await saveSettings(c.env.DB, { totpSecret: s.totpSecretPending, totpEnabled: '1', totpSecretPending: '' })
+  return c.json({ ok: true })
+})
+
+api.post('/admin/totp/disable', async (c) => {
+  const user = c.get('user')
+  if (!rateLimit(`totp-disable:${clientIp(c.req.raw)}`, 5, 60_000)) return jsonError('操作太频繁，请稍后再试', 429)
+  const body = await c.req.json<{ password?: string }>().catch(() => null)
+  const row = await c.env.DB.prepare('SELECT password_hash, salt FROM users WHERE id = ?').bind(user.id).first<{ password_hash: string; salt: string }>()
+  if (!row) return jsonError('账号不存在', 404)
+  const { hash } = await hashPassword(body?.password || '', row.salt)
+  if (!safeEqual(hash, row.password_hash)) return jsonError('登录密码不对', 400)
+  await saveSettings(c.env.DB, { totpEnabled: '0', totpSecret: '', totpSecretPending: '' })
+  return c.json({ ok: true })
+})
+
+/** 活跃会话列表（B13）：token 落库即 SHA-256（AGENTS「会话 token」节），出参的 tokenHash 不可逆可作撤销标识 */
+api.get('/admin/sessions', async (c) => {
+  const user = c.get('user')
+  const currentHash = await tokenHash(getCookie(c.req.raw, SESSION_COOKIE) || '')
+  const rows = await c.env.DB.prepare(
+    'SELECT token, created_at, expires_at FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC'
+  )
+    .bind(user.id, Date.now())
+    .all<{ token: string; created_at: number; expires_at: number }>()
+  const sessions = (rows.results ?? []).map((r) => ({
+    tokenHash: r.token,
+    isCurrent: r.token === currentHash,
+    createdAt: r.created_at,
+    expiresAt: r.expires_at,
+  }))
+  return c.json({ ok: true, sessions })
+})
+
+/** 撤销其他设备会话（B13）：按 token_hash 删且限定 user_id；当前会话不许自撤（退出走「退出」按钮） */
+api.delete('/admin/sessions', async (c) => {
+  const user = c.get('user')
+  const body = await c.req.json<{ tokenHash?: string }>().catch(() => null)
+  const target = String(body?.tokenHash || '')
+  if (!/^[0-9a-f]{64}$/.test(target)) return jsonError('会话标识非法')
+  const currentHash = await tokenHash(getCookie(c.req.raw, SESSION_COOKIE) || '')
+  if (target === currentHash) return jsonError('当前会话不能在这里撤销——退出登录请用侧栏「退出」')
+  const res = await c.env.DB.prepare('DELETE FROM sessions WHERE token = ? AND user_id = ?').bind(target, user.id).run()
+  if (!res.meta.changes) return jsonError('会话不存在或已过期', 404)
+  return c.json({ ok: true })
+})
 
 api.get('/admin/stats', async (c) => {
   const db = c.env.DB
@@ -881,7 +989,10 @@ api.put('/admin/posts/:id', async (c) => {
   if ('tooBig' in p) return jsonError('正文过长（上限约 1MB）')
   // 缺键即保留（编辑器恒发全量；列表页状态切换只发 status——缺 content/tags 等键时不能清空）
   const title = p.has.title ? p.title || '无标题' : existing.title
-  const slug = p.has.slug && p.slug && p.slug !== existing.slug ? await uniqueSlug(c.env.DB, p.slug, id) : existing.slug
+  // slug 变更时把旧值追加进 old_slugs（B22）：旧地址此后永久 301 到新地址；缺键即保留语义下不追加
+  const slugChanged = !!(p.has.slug && p.slug && p.slug !== existing.slug)
+  const slug = slugChanged ? await uniqueSlug(c.env.DB, p.slug, id) : existing.slug
+  const oldSlugs = slugChanged ? appendOldSlug(existing.old_slugs, existing.slug, slug) : existing.old_slugs || '[]'
   const content = p.has.content ? sanitizeHtml(p.content) : existing.content
   // status 先解析（部分更新语义：缺键沿用库里状态），summary 兜底按解析后的状态算，别用 payload 默认值。
   // 密码文的自动摘要同样留空（同 POST 创建口径）：summary 是公开导读面，加密正文不出前 80 字
@@ -910,10 +1021,11 @@ api.put('/admin/posts/:id', async (c) => {
   // AI 生成标注：同缺键即保留口径（列表页只发 {status} 的 PUT 不得误清）
   const aiGenerated = p.has.aiGenerated ? p.aiGenerated : (existing.ai_generated ?? 0)
   await c.env.DB.prepare(
-    `UPDATE posts SET slug = ?, title = ?, content = ?, summary = ?, cover = ?, tags = ?, status = ?, pinned = ?, published_at = ?, publish_at = ?, min_tier = ?, password_hash = ?, ai_generated = ?, updated_at = ? WHERE id = ?`
+    `UPDATE posts SET slug = ?, old_slugs = ?, title = ?, content = ?, summary = ?, cover = ?, tags = ?, status = ?, pinned = ?, published_at = ?, publish_at = ?, min_tier = ?, password_hash = ?, ai_generated = ?, updated_at = ? WHERE id = ?`
   )
     .bind(
       slug,
+      oldSlugs,
       title,
       content,
       summary,
@@ -2287,6 +2399,213 @@ api.post('/admin/bundle/delete', async (c) => {
   }
   await c.env.IMAGES.delete(key)
   return c.json({ ok: true })
+})
+
+/* ---------------- WordPress 导入（B5 搬家导入工具，WXR 1.2） ----------------
+ * 两步式：① POST /admin/import/wxr 上传 WXR 全文——解析映射后一次性写入文章 / 页面 /
+ * 评论 / 分类标签（保留原状态与原发布时间），图片不阻塞、以附件清单形式返回；
+ * ② POST /admin/import/wxr/step 由前端逐批驱动图片转存（Workers 子请求预算扛不住
+ * 一次几百张），服务端转存后全局替换正文 / 封面里的旧地址。解析与映射的纯函数在
+ * src/import-wxr.ts（tests/import-wxr.test.ts 直接导入）；防线：演示站 404、限流、
+ * 上限常量整体 400、正文 sanitizeHtml 落库、不逐篇触发发布广播（防 TG 轰炸）。 */
+
+api.post('/admin/import/wxr', async (c) => {
+  if (isDemo(c.env)) return jsonError('演示站不开放导入', 404)
+  if (!rateLimit(`wxr-import:${clientIp(c.req.raw)}`, 3, 10 * 60_000)) return jsonError('操作太频繁，请 10 分钟后再试', 429)
+  const xml = await c.req.text()
+  if (new TextEncoder().encode(xml).length > MAX_WXR_BYTES) return jsonError(`WXR 文件超过 ${Math.floor(MAX_WXR_BYTES / 1024 / 1024)}MB 上限，请在 WordPress 用「按作者 / 日期」分卷导出`)
+  const parsed = parseWxr(xml)
+  if (!parsed.ok) return jsonError('不是有效的 WordPress 导出文件（WXR / RSS 结构不符）')
+  const m = mapWxrImport(parsed.items)
+  if (!m.posts.length && !m.pages.length) return jsonError('WXR 里没有可导入的文章或页面（全部被跳过或为空）')
+  if (m.posts.length > MAX_IMPORT_POSTS) return jsonError(`文章 ${m.posts.length} 篇超过单次上限 ${MAX_IMPORT_POSTS}，请在 WordPress 按作者 / 日期分卷导出后分批导入`)
+  if (m.pages.length > MAX_IMPORT_PAGES) return jsonError(`页面 ${m.pages.length} 个超过单次上限 ${MAX_IMPORT_PAGES}，请分卷导出`)
+  if (m.counts.protected > MAX_IMPORT_PASSWORDS) return jsonError(`带访问密码的文章 ${m.counts.protected} 篇超过单次上限 ${MAX_IMPORT_PASSWORDS}（密码哈希是慢操作），请先处理或分卷导入`)
+  if (m.images.length > MAX_IMPORT_IMAGES) return jsonError(`附件图片 ${m.images.length} 张超过单次上限 ${MAX_IMPORT_IMAGES}，请在媒体库精简后重新导出，或分卷导入`)
+
+  const db = c.env.DB
+  const user = c.get('user')
+  const now = Date.now()
+
+  // slug 全量预取（posts + pages 两表、含回收站占用行——与 uniqueSlugIn 同口径），导入期内存去重
+  const slugTaken = new Set<string>()
+  const [exPost, exPage] = await Promise.all([
+    db.prepare('SELECT slug FROM posts WHERE deleted_at IS NULL').all<{ slug: string }>(),
+    db.prepare('SELECT slug FROM pages').all<{ slug: string }>(),
+  ])
+  for (const r of exPost.results ?? []) slugTaken.add(r.slug)
+  for (const r of exPage.results ?? []) slugTaken.add(r.slug)
+  const nextSlug = (base: string, wpId: number): string => {
+    let s = cleanSlug(base) || `wp-${wpId}`
+    if (!slugTaken.has(s)) {
+      slugTaken.add(s)
+      return s
+    }
+    for (let i = 2; ; i++) {
+      const candidate = `${s}-${i}`
+      if (!slugTaken.has(candidate)) {
+        slugTaken.add(candidate)
+        return candidate
+      }
+    }
+  }
+
+  // 分类：现有名字 → id；缺失的先建（slug 用站内 slugify 口径）
+  const catRows = await db.prepare('SELECT id, name FROM categories').all<{ id: number; name: string }>()
+  const catIdByName = new Map<string, number>((catRows.results ?? []).map((r) => [r.name, r.id]))
+  let catSort = (catRows.results ?? []).length
+  for (const name of m.categoryNames) {
+    if (catIdByName.has(name)) continue
+    const cat = await createCategory(db, name, slugify(name), catSort++)
+    catIdByName.set(name, cat.id)
+  }
+
+  // 文章 / 页面：10 条一批并发插入（逐条 .run() 拿 last_row_id，不做 meta 赌注）
+  const postIdByWp = new Map<number, number>()
+  let publishedNoTime = 0
+  for (let i = 0; i < m.posts.length; i += 10) {
+    await Promise.all(
+      m.posts.slice(i, i + 10).map(async (p) => {
+        const clean = sanitizeHtml(p.content)
+        const passwordHash = p.password ? await hashPostPassword(p.password) : ''
+        const publishedAt = p.status === 'published' ? (p.publishedAt ?? now) : null
+        if (p.status === 'published' && p.publishedAt == null) publishedNoTime++
+        const res = await db
+          .prepare(
+            `INSERT INTO posts (slug, title, content, summary, cover, tags, status, pinned, author_id, published_at, publish_at, min_tier, password_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'all', ?, ?, ?)`
+          )
+          .bind(
+            nextSlug(p.slug || p.title, p.wpId),
+            p.title,
+            clean,
+            // 摘要：WXR 手写摘要优先；密码文留空（summary 是对外导读面，同 api.ts 建文口径）
+            p.excerpt.trim() || (passwordHash ? '' : excerpt(clean, 80)),
+            '', // 封面由图片转存阶段回填（_thumbnail_id → 附件映射）
+            JSON.stringify(p.tags.filter((t) => t)),
+            p.status,
+            user.id,
+            publishedAt,
+            p.publishAt,
+            passwordHash,
+            publishedAt ?? now,
+            now
+          )
+          .run()
+        postIdByWp.set(p.wpId, Number(res.meta.last_row_id))
+      })
+    )
+  }
+  const pageIdByWp = new Map<number, number>()
+  for (let i = 0; i < m.pages.length; i += 10) {
+    await Promise.all(
+      m.pages.slice(i, i + 10).map(async (p) => {
+        const clean = sanitizeHtml(p.content)
+        const publishedAt = p.status === 'published' ? (p.publishedAt ?? now) : null
+        const res = await db
+          .prepare('INSERT INTO pages (title, slug, content, status, show_in_nav, sort, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)')
+          .bind(p.title, nextSlug(p.slug || p.title, p.wpId), clean, p.status, publishedAt ?? now, now)
+          .run()
+        pageIdByWp.set(p.wpId, Number(res.meta.last_row_id))
+      })
+    )
+  }
+
+  // 文章 → 分类关联
+  const catLinks: D1PreparedStatement[] = []
+  for (const p of m.posts) {
+    const postId = postIdByWp.get(p.wpId)
+    if (!postId) continue
+    const catId = p.categories.map((n) => catIdByName.get(n)).find(Boolean)
+    if (catId) catLinks.push(db.prepare('INSERT INTO post_categories (post_id, category_id) VALUES (?, ?)').bind(postId, catId))
+  }
+  if (catLinks.length) await db.batch(catLinks)
+
+  // 评论：按父引用分层（拓扑序：父评论必在更早的层），层内 10 条并发
+  const commentIdByWp = new Map<number, number>()
+  const pendingComments = m.comments.slice()
+  let insertedComments = 0
+  for (;;) {
+    const layer = pendingComments.filter((cm) => !cm.parentWpId || commentIdByWp.has(cm.parentWpId))
+    if (!layer.length) break
+    for (let i = 0; i < layer.length; i += 10) {
+      await Promise.all(
+        layer.slice(i, i + 10).map(async (cm) => {
+          const postId = postIdByWp.get(cm.postKey) ?? pageIdByWp.get(cm.postKey) ?? 0
+          if (!postId) return // 目标篇目被跳过（如超长文），评论随之丢弃
+          const res = await db
+            .prepare(
+              `INSERT INTO comments (post_id, weibo_id, parent_id, is_admin, member_id, nickname, email, website, content, status, created_at)
+               VALUES (?, 0, ?, 0, 0, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              postId,
+              cm.parentWpId ? (commentIdByWp.get(cm.parentWpId) ?? 0) : 0,
+              cm.nickname || '匿名',
+              cm.email.slice(0, 120),
+              cm.website.slice(0, 300),
+              sanitizeHtml(cm.content) || '（空评论）',
+              cm.status,
+              cm.createdAt ?? now
+            )
+            .run()
+          commentIdByWp.set(cm.wpId, Number(res.meta.last_row_id))
+          insertedComments++
+        })
+      )
+    }
+    for (const cm of layer) {
+      const idx = pendingComments.indexOf(cm)
+      if (idx !== -1) pendingComments.splice(idx, 1)
+    }
+  }
+
+  // 内容变更即时失效（AGENTS.md pagecache 节：写库成功后补清理）
+  c.executionCtx.waitUntil(purgePageCache(c.env.DB))
+  return c.json({
+    ok: true,
+    report: {
+      posts: m.posts.length,
+      pages: m.pages.length,
+      comments: insertedComments,
+      categories: catLinks.length,
+      skipped: m.skipped,
+      publishedNoTime,
+    },
+    images: m.images,
+    batches: Math.ceil(m.images.length / IMPORT_IMAGE_BATCH),
+  })
+})
+
+/** 图片转存分步：前端持附件清单循环驱动，每批 ≤10 张；转存成功后全局替换正文 / 封面里的旧地址 */
+api.post('/admin/import/wxr/step', async (c) => {
+  if (isDemo(c.env)) return jsonError('演示站不开放导入', 404)
+  if (!rateLimit(`wxr-step:${clientIp(c.req.raw)}`, 30, 10 * 60_000)) return jsonError('操作太频繁，请稍后再试', 429)
+  const body = await c.req.json<{ urls?: unknown }>().catch(() => null)
+  const urls = Array.isArray(body?.urls) ? body!.urls.filter((u): u is string => typeof u === 'string') : []
+  if (!urls.length || urls.length > IMPORT_IMAGE_BATCH) return jsonError('urls 需为 1-10 个图片地址')
+  const moved: { from: string; to: string }[] = []
+  const failed: string[] = []
+  for (const [i, url] of urls.entries()) {
+    if (!/^https?:\/\//i.test(url)) {
+      failed.push(url)
+      continue
+    }
+    const local = await transferImage(c.env, url, `WP导入图-${i + 1}`)
+    if (!local) {
+      failed.push(url)
+      continue
+    }
+    await Promise.all([
+      c.env.DB.prepare('UPDATE posts SET content = replace(content, ?, ?), cover = replace(cover, ?, ?) WHERE content LIKE ? OR cover = ?')
+        .bind(url, local, url, local, `%${url}%`, url)
+        .run(),
+      c.env.DB.prepare('UPDATE pages SET content = replace(content, ?, ?) WHERE content LIKE ?').bind(url, local, `%${url}%`).run(),
+    ])
+    moved.push({ from: url, to: local })
+  }
+  if (moved.length) c.executionCtx.waitUntil(purgePageCache(c.env.DB))
+  return c.json({ ok: true, moved, failed })
 })
 
 /* ---------------- 清空本站内容（整站搬家的准备步骤：把任何站变回「可导入的空站」） ----------------

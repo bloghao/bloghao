@@ -115,7 +115,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
   rankTopN: '10',
   // 注册人机验证（Cloudflare Turnstile，A2 根治）：两键成对填写才启用（PUT 校验成对），都留空 = 关闭；
   // Secret 属敏感键（api.ts SECRET_SETTINGS 打码），sitekey 是公开值、随 /member 页下发给 site.js
-  turnstileSiteKey: '',
+  // 两步验证（B13）：totpEnabled 开关 + totpSecret 密钥（SECRET_SETTINGS 打码）+ totpSecretPending 绑定中暂存
+  totpEnabled: '',
+    turnstileSiteKey: '',
   turnstileSecret: '',
   // 英文测试版（内部代号 English 0.1，见 src/i18n.ts）：edition 是后台可切的语言版本；
   // editionEnStatus 是运行状态（active 正常 / fallback 渲染异常已自动回退中文，重新开启时重置）
@@ -140,6 +142,9 @@ export const DEFAULT_SETTINGS: Record<string, string> = {
  *  唯一来源就在这里——新增敏感键只改这张表，别在别处再抄一份（曾因清单分叉漏打码）。
  *  明文只在生成时返回一次；打码占位符提交 = 保留原值（同 SECRET_SETTINGS 口径） */
 export const SECRET_SETTINGS = [
+  // 两步验证（B13）：secret 是验证器密钥本体、pending 是绑定进行中的暂存——全部打码
+  'totpSecret',
+  'totpSecretPending',
   'externalToken',
   'telegramBotToken',
   'telegramWebhookSecret',
@@ -352,6 +357,18 @@ export async function listPosts(db: D1Database, opts: ListPostsOptions = {}): Pr
 export async function getPostBySlug(db: D1Database, slug: string): Promise<PostRow | null> {
   // 回收站过滤：文章页与公开评论接口靠 status 兜底判可见性，已删行必须查不到（否则软删后照常渲染）
   return db.prepare('SELECT * FROM posts WHERE slug = ? AND deleted_at IS NULL').bind(slug).first<PostRow>()
+}
+
+/** 旧 slug 反查（B22）：直链 404 前查历史 slug，命中**现存已发布**文章即 301 过去。
+ *  回收站 / 草稿 / 站点可见窗口外一律不命中（与 renderPost 的 404 条件同口径——301 与 404 的
+ *  信息差不许越过「窗口外不可见」这第一道门，防泄漏清单同款）。cutoff 传 0 = 不限窗口 */
+export async function findPublishedByOldSlug(db: D1Database, slug: string, cutoff: number): Promise<{ id: number; slug: string } | null> {
+  const cond = cutoff > 0 ? 'AND COALESCE(published_at, created_at, 0) >= ?' : ''
+  const binds = cutoff > 0 ? [jsonItemLikePattern(slug), cutoff] : [jsonItemLikePattern(slug)]
+  return db
+    .prepare(`SELECT id, slug FROM posts WHERE old_slugs LIKE ? ESCAPE '\\' AND deleted_at IS NULL AND status = 'published' ${cond} ORDER BY COALESCE(published_at, created_at, 0) DESC LIMIT 1`)
+    .bind(...binds)
+    .first<{ id: number; slug: string }>()
 }
 
 export async function getPostById(db: D1Database, id: number): Promise<PostRow | null> {
@@ -1023,6 +1040,8 @@ const SCHEMA_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: 'posts', column: 'password_hash', ddl: "ALTER TABLE posts ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''" },
   // AI 生成标注（编辑器「更多」自愿申报，<人工智能生成合成内容标识办法> 显式标识口径）：0/1，前台文章页 meta 行显示
   { table: 'posts', column: 'ai_generated', ddl: 'ALTER TABLE posts ADD COLUMN ai_generated INTEGER NOT NULL DEFAULT 0' },
+  // 旧 slug 301（B22）：JSON 数组存历史 slug，改 slug 时追加（utils.ts appendOldSlug 去重/上限），直链 404 前查它 301 到新地址
+  { table: 'posts', column: 'old_slugs', ddl: "ALTER TABLE posts ADD COLUMN old_slugs TEXT NOT NULL DEFAULT '[]'" },
   // 会员昵称 30 天一次修改窗口（src/utils.ts nicknameCooldown）：NULL = 从未改过，首次修改不受限
   { table: 'members', column: 'display_name_changed_at', ddl: 'ALTER TABLE members ADD COLUMN display_name_changed_at INTEGER' },
   // 评论头像（C2）：绑定的 QQ 号，仅头像抓取记账位——任何公开出参不携带（头像走站内转存，见 members.avatar）
